@@ -88,6 +88,18 @@
       transform: scale(0.96);
     }
 
+    .glass-btn.recording {
+      border-color: rgba(255, 92, 138, 0.9);
+      background: rgba(255, 68, 120, 0.34);
+      color: #ffdce8;
+      animation: recPulse 1.2s ease-in-out infinite;
+    }
+
+    @keyframes recPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(255, 82, 134, 0.45); }
+      50% { box-shadow: 0 0 0 8px rgba(255, 82, 134, 0); }
+    }
+
     .glass-btn svg {
       width: 20px;
       height: 20px;
@@ -350,6 +362,9 @@
     </button>
     <button class="glass-btn" id="btnSave" title="Save PNG (S)" data-tip="Save PNG (S)" aria-label="Save PNG">
       <svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+    </button>
+    <button class="glass-btn" id="btnRecord" title="Record Video (V)" data-tip="Video (V)" aria-label="Record Video">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg>
     </button>
     <button class="glass-btn" id="btnSound" title="Toggle music (M)" data-tip="Music (M)" aria-label="Toggle music">
       <svg id="iconSoundOn" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
@@ -1830,9 +1845,10 @@
       const Music = (() => {
         let actx = null;
         let masterGain = null;
+        let streamDest = null;
         let reverbNode = null;
         let started = false;
-        let muted = localStorage.getItem("cupid_muted") === "1";
+        let muted = urlParams.get("autorecord") !== "1" && localStorage.getItem("cupid_muted") === "1";
         let schedulerTimer = null;
         let nextNoteTime = 0;
         let step16 = 0;
@@ -1960,6 +1976,10 @@
             masterGain = actx.createGain();
             masterGain.gain.value = muted ? 0 : 0.72;
             masterGain.connect(actx.destination);
+            if (actx.createMediaStreamDestination) {
+              streamDest = actx.createMediaStreamDestination();
+              masterGain.connect(streamDest);
+            }
 
             reverbNode = actx.createConvolver();
             reverbNode.buffer = createReverbIR(actx);
@@ -2005,6 +2025,7 @@
           toggleMute,
           pluckHarp,
           playWritingNote,
+          getAudioStream: () => (streamDest ? streamDest.stream : null),
           isStarted: () => started
         };
       })();
@@ -2283,6 +2304,9 @@
             phase = "drifting";
             phaseTime = 0;
           }
+          if (VideoRec.isActive() && phaseTime >= 3.2) {
+            VideoRec.stop();
+          }
         } else if (phase === "drifting") {
           const dp = clamp(phaseTime / CONFIG.driftAwaySeconds, 0, 1);
           driftAlpha = 1 - dp;
@@ -2426,6 +2450,98 @@
         link.click();
       }
 
+      const btnRecord = document.getElementById("btnRecord");
+      const autoRecordPost = urlParams.get("post");
+      const isAutoRecord = urlParams.get("autorecord") === "1";
+
+      if (isAutoRecord) {
+        controlsEl.style.display = "none";
+        musicHintEl.style.display = "none";
+      }
+
+      const VideoRec = (() => {
+        let recorder = null;
+        let chunks = [];
+        let active = false;
+        let mimeType = "";
+
+        function pickMime() {
+          const list = [
+            "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+            "video/mp4",
+            "video/webm;codecs=vp9,opus",
+            "video/webm;codecs=vp8,opus",
+            "video/webm"
+          ];
+          if (typeof MediaRecorder === "undefined") return "";
+          for (const t of list) {
+            if (MediaRecorder.isTypeSupported(t)) return t;
+          }
+          return "";
+        }
+
+        function start(restartShow = true) {
+          if (active || typeof MediaRecorder === "undefined" || !canvas.captureStream) return;
+          Music.start();
+          if (restartShow && sourceImage) startShow(sourceImage);
+
+          const videoStream = canvas.captureStream(30);
+          const audioStream = Music.getAudioStream();
+          const tracks = [...videoStream.getVideoTracks()];
+          if (audioStream) tracks.push(...audioStream.getAudioTracks());
+          const combined = new MediaStream(tracks);
+
+          mimeType = pickMime();
+          const opts = { videoBitsPerSecond: 6000000 };
+          if (mimeType) opts.mimeType = mimeType;
+
+          chunks = [];
+          recorder = new MediaRecorder(combined, opts);
+          recorder.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+          };
+          recorder.onstop = async () => {
+            active = false;
+            btnRecord.classList.remove("recording");
+            const finalType = mimeType || "video/webm";
+            const ext = finalType.includes("mp4") ? "mp4" : "webm";
+            const blob = new Blob(chunks, { type: finalType });
+            if (autoRecordPost) {
+              try {
+                await fetch(autoRecordPost, {
+                  method: "POST",
+                  headers: { "Content-Type": finalType, "X-Ext": ext },
+                  body: blob
+                });
+              } catch {}
+              return;
+            }
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `cupid-portrait-${(CONFIG.name || "art").replace(/[^a-z0-9_-]+/gi, "_")}.${ext}`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 4000);
+          };
+
+          recorder.start(250);
+          active = true;
+          btnRecord.classList.add("recording");
+        }
+
+        function stop() {
+          if (!active || !recorder) return;
+          if (recorder.state !== "inactive") recorder.stop();
+        }
+
+        function toggle() {
+          if (active) stop();
+          else start(true);
+        }
+
+        return { start, stop, toggle, isActive: () => active };
+      })();
+
       function openNameModal() {
         nameModalInput.value = CONFIG.name;
         nameModal.classList.remove("hidden");
@@ -2461,6 +2577,12 @@
         e.stopPropagation();
         markActive();
         savePng();
+      });
+
+      btnRecord.addEventListener("click", (e) => {
+        e.stopPropagation();
+        markActive();
+        VideoRec.toggle();
       });
 
       document.getElementById("btnSound").addEventListener("click", (e) => {
@@ -2621,6 +2743,7 @@
         else if (k === "n") openNameModal();
         else if (k === "r" && sourceImage) startShow(sourceImage);
         else if (k === "s") savePng();
+        else if (k === "v") VideoRec.toggle();
         else if (k === "m") Music.toggleMute();
       });
 
@@ -2632,7 +2755,10 @@
           return;
         }
         const fbImg = new Image();
-        fbImg.onload = () => startShow(fbImg);
+        fbImg.onload = () => {
+          startShow(fbImg);
+          if (isAutoRecord) VideoRec.start(false);
+        };
         fbImg.onerror = () => welcomeOverlay.classList.remove("hidden");
         fbImg.src = baked;
       }
@@ -2648,6 +2774,7 @@
           tg.drawImage(initialImg, 0, 0, 2, 2);
           tg.getImageData(0, 0, 1, 1);
           startShow(initialImg);
+          if (isAutoRecord) VideoRec.start(false);
         } catch {
           tryFallbackPortrait();
         }
